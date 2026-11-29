@@ -200,7 +200,7 @@ void panel_gather(const DdlaHandle_t& h, int m, int n, int width, T* A, int ia, 
         detail::swap_rows<Backend,T>(h, A, desc, r, right, A, desc, pivot, right,
                                      last_col-right, rows, recv);
     }
-    matrix_impl::scatter_run<Backend,T>(h,m,width,A,ia+1,ja+1,desc,root_rank,window,m,true,
+    matrix_impl::scatter_run<Backend,T>(h,m,width,A,ia+1,ja+1,desc,root_rank,window,m,
                                         pool,pool_bytes,peers,peer_bytes);
 }
 

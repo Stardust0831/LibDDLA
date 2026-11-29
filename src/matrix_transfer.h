@@ -31,8 +31,8 @@ void scatter_check(const DdlaHandle_t& h, int m, int n, T* A, int ia, int ja,
     const int* desc, int root, const T* src, int ldsrc);
 
 // The scratch of gather_run / scatter_run for one window, on this rank.
-// Backend: the packing buffer (its own block on a participant, the rest of the
-// window on the root).  Host: the root's list of peer blocks (one Block per
+// Backend: the packing buffer (its own block on a participant, the largest
+// active non-root block on the root). Host: the root's list of peer blocks (one Block per
 // other participant).  Index math only: no communication, no data access.  A
 // caller that moves many windows through one scratch sizes it for all of them:
 // m * n entries and h->nprocs - 1 blocks bound every m x n window.
@@ -49,15 +49,15 @@ std::array<std::size_t,2> scatter_rows_staging_bytes(const DdlaHandle_t&,int k,
 // Gather A(ia:ia+m-1, ja:ja+n-1) into dst on root, or scatter src on root into
 // it, on the caller's scratch: no validation, no allocation, no grid
 // collective.  All members of the selected communication scope participate.
-// With group_root = false, scatter leaves grouping the root's sends to the
-// caller.
+// These routines own their communication groups and must not be wrapped in
+// an outer group: each batch must be enqueued before its packing is reused.
 template <DdlaBackend B, typename T>
 void gather_run(const DdlaHandle_t& h, int m, int n, const T* A, int ia, int ja,
     const int* desc, int root, T* dst, int lddst,
     void* backend_work, std::size_t backend_bytes, void* host_work, std::size_t host_bytes);
 template <DdlaBackend B, typename T>
 void scatter_run(const DdlaHandle_t& h, int m, int n, T* A, int ia, int ja,
-    const int* desc, int root, const T* src, int ldsrc, bool group_root,
+    const int* desc, int root, const T* src, int ldsrc,
     void* backend_work, std::size_t backend_bytes, void* host_work, std::size_t host_bytes);
 
 // Local copy between distributed blocks and their global-order window.

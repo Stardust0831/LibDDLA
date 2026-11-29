@@ -71,21 +71,50 @@ Peer transfer_peer(const DdlaHandle_t& h, int m, int n, int ia, int ja, const in
     return {r0, c0, r1 - r0, c1 - c0, pr, pc};
 }
 
-// The root stores the other participants' blocks back to back in its pack.
+// A participant packs its own shard; the root reuses space for the largest
+// non-root shard. Use this same bound for validation, sizing and execution.
+std::size_t transfer_packing_count(const DdlaHandle_t& h, int m, int n, int ia, int ja,
+                                   const int* d, CommScope scope, int root_col,
+                                   int root_peer, int rank, int peers)
+{
+    if (rank != root_peer)
+        return block_size(transfer_peer(h, m, n, ia, ja, d, scope, root_col, rank));
+    std::size_t count = 0;
+    for (int k = 0; k < peers; ++k)
+        if (k != root_peer)
+            count = std::max(count, block_size(transfer_peer(h, m, n, ia, ja, d, scope, root_col, k)));
+    return count;
+}
+
+// Metadata remains in rank order. Storage is assigned one bounded batch at
+// a time so smaller shards can still share a communication group and mapper.
 template <typename T>
 int transfer_peer_blocks(const DdlaHandle_t& h, int m, int n, int ia, int ja, const int* d,
                          CommScope scope, int root_col, int root_peer, int peers,
-                         T* packed, Block<T>* blocks)
+                         Block<T>* blocks)
 {
     int count = 0;
-    std::size_t offset = 0;
     for (int k = 0; k < peers; ++k) {
         if (k == root_peer) continue;
         const Peer p = transfer_peer(h, m, n, ia, ja, d, scope, root_col, k);
-        ::new (static_cast<void*>(blocks + count++)) Block<T>{packed ? packed + offset : nullptr, p.rows, p};
-        offset += block_size(p);
+        ::new (static_cast<void*>(blocks + count++)) Block<T>{nullptr, p.rows, p};
     }
     return count;
+}
+
+template <typename T>
+int transfer_batch(T* packed, std::size_t capacity, Block<T>* blocks, int count)
+{
+    std::size_t used = 0;
+    int batch = 0;
+    for (; batch < count; ++batch) {
+        const std::size_t size = block_size(blocks[batch].p);
+        if (size > capacity - used) break;
+        blocks[batch].data = size ? packed + used : nullptr;
+        used += size;
+    }
+    assert(batch > 0); // capacity holds every individual shard, including empty ones
+    return batch;
 }
 
 // The MPI paths of commSend/commRecv take an int count, so long messages go
@@ -158,7 +187,7 @@ std::size_t validate(const DdlaHandle_t& h, int m, int n, const T* A, int ia, in
                         if (!A) throw std::invalid_argument("null local matrix data");
                         require_device<B>(A, "local matrix data must be device memory");
                     }
-                    count = rank == root_peer ? std::size_t(m) * n - block_size(self) : block_size(self);
+                    count = transfer_packing_count(h,m,n,ia,ja,d,scope,root_col,root_peer,rank,peers);
                 }
             }
             return count;
@@ -185,8 +214,7 @@ void transfer_workspace_size(const DdlaHandle_t& h, int m, int n, int ia, int ja
     int root_peer, root_col, rank, peers;
     CommScope scope;
     if (!transfer_scope(h, n, ja, desc, root, root_peer, root_col, scope, rank, peers)) return;
-    const Peer self = transfer_peer(h, m, n, ia, ja, desc, scope, root_col, rank);
-    *backend_bytes = (rank == root_peer ? std::size_t(m) * n - block_size(self) : block_size(self)) * sizeof(T);
+    *backend_bytes = transfer_packing_count(h,m,n,ia,ja,desc,scope,root_col,root_peer,rank,peers) * sizeof(T);
     if (rank == root_peer) *host_bytes = std::size_t(peers - 1) * sizeof(Block<T>);
 }
 
@@ -233,7 +261,8 @@ void gather_run(const DdlaHandle_t& h, int m, int n, const T* A, int ia, int ja,
     CommScope scope;
     if (!transfer_scope(h, n, ja, d, root, root_peer, root_col, scope, rank, peers)) return;
     const Peer self = transfer_peer(h, m, n, ia, ja, d, scope, root_col, rank);
-    assert((rank == root_peer ? std::size_t(m) * n - block_size(self) : block_size(self)) * sizeof(T) <= backend_bytes);
+    const std::size_t capacity = transfer_packing_count(h,m,n,ia,ja,d,scope,root_col,root_peer,rank,peers);
+    assert(capacity * sizeof(T) <= backend_bytes);
     T* const packed = static_cast<T*>(backend_work);
     const Block<T> own{block_size(self) ? const_cast<T*>(A) + self.row0 + std::size_t(self.col0) * d[DDLA_LLD_] : nullptr, d[DDLA_LLD_], self};
 
@@ -251,25 +280,30 @@ void gather_run(const DdlaHandle_t& h, int m, int n, const T* A, int ia, int ja,
     // Nothing moves when dst is exactly the root's local view of the window.
     if (own.data == dst && own.ld == lddst && own.p.rows == m && own.p.cols == n) return;
 
-    // The root's own block is copied before the receives, while the peers
-    // are still packing; the received blocks follow in one batch.
+    // The root's own block is copied while the peers are still packing.
     map_blocks<B>(h, false, &own, 1, d, ia, ja, m, n, dst, lddst);
     assert(std::size_t(peers - 1) * sizeof(Block<T>) <= host_bytes);
     Block<T>* const blocks = static_cast<Block<T>*>(host_work);
-    const int count = transfer_peer_blocks(h, m, n, ia, ja, d, scope, root_col, root_peer, peers, packed, blocks);
-    commGroupStart<B>(h);
-    for (int k = 0; k < count; ++k) {
-        const Block<T>& b = blocks[k];
-        recv<B>(h, scope, b.data, block_size(b.p), scope == CommScope::Col ? b.p.prow : h->rc_to_rank(b.p.prow, b.p.pcol));
+    const int count = transfer_peer_blocks(h, m, n, ia, ja, d, scope, root_col, root_peer, peers, blocks);
+    for (int first = 0; first < count;) {
+        const int batch = transfer_batch(packed, capacity, blocks + first, count - first);
+        commGroupStart<B>(h);
+        for (int k = first; k < first + batch; ++k) {
+            const Block<T>& b = blocks[k];
+            recv<B>(h, scope, b.data, block_size(b.p), scope == CommScope::Col ? b.p.prow : h->rc_to_rank(b.p.prow, b.p.pcol));
+        }
+        commGroupEnd<B>(h);
+        map_blocks<B>(h, false, blocks + first, batch, d, ia, ja, m, n, dst, lddst);
+        // CCL receives and mapping use h->stream, with each group closed
+        // before mapping. MPI receives synchronize that stream before reuse.
+        first += batch;
     }
-    commGroupEnd<B>(h);
-    map_blocks<B>(h, false, blocks, count, d, ia, ja, m, n, dst, lddst);
 }
 
 // Component 3, with the scratch of gather_run.
 template <DdlaBackend B, typename T>
 void scatter_run(const DdlaHandle_t& h, int m, int n, T* A, int ia, int ja,
-                 const int* d, int root, const T* src, int ldsrc, bool group_root,
+                 const int* d, int root, const T* src, int ldsrc,
                  void* backend_work, [[maybe_unused]] std::size_t backend_bytes,
                  void* host_work, [[maybe_unused]] std::size_t host_bytes)
 {
@@ -280,7 +314,8 @@ void scatter_run(const DdlaHandle_t& h, int m, int n, T* A, int ia, int ja,
     CommScope scope;
     if (!transfer_scope(h, n, ja, d, root, root_peer, root_col, scope, rank, peers)) return;
     const Peer self = transfer_peer(h, m, n, ia, ja, d, scope, root_col, rank);
-    assert((rank == root_peer ? std::size_t(m) * n - block_size(self) : block_size(self)) * sizeof(T) <= backend_bytes);
+    const std::size_t capacity = transfer_packing_count(h,m,n,ia,ja,d,scope,root_col,root_peer,rank,peers);
+    assert(capacity * sizeof(T) <= backend_bytes);
     T* const packed = static_cast<T*>(backend_work);
     const Block<T> own{block_size(self) ? A + self.row0 + std::size_t(self.col0) * d[DDLA_LLD_] : nullptr, d[DDLA_LLD_], self};
 
@@ -301,15 +336,21 @@ void scatter_run(const DdlaHandle_t& h, int m, int n, T* A, int ia, int ja,
     T* const window = const_cast<T*>(src);  // only read: map copies window -> blocks
     assert(std::size_t(peers - 1) * sizeof(Block<T>) <= host_bytes);
     Block<T>* const blocks = static_cast<Block<T>*>(host_work);
-    const int count = transfer_peer_blocks(h, m, n, ia, ja, d, scope, root_col, root_peer, peers, packed, blocks);
-    map_blocks<B>(h, true, blocks, count, d, ia, ja, m, n, window, ldsrc);
+    const int count = transfer_peer_blocks(h, m, n, ia, ja, d, scope, root_col, root_peer, peers, blocks);
     map_blocks<B>(h, true, &own, 1, d, ia, ja, m, n, window, ldsrc);
-    if (group_root) commGroupStart<B>(h);
-    for (int k = 0; k < count; ++k) {
-        const Block<T>& b = blocks[k];
-        send<B>(h, scope, b.data, block_size(b.p), scope == CommScope::Col ? b.p.prow : h->rc_to_rank(b.p.prow, b.p.pcol));
+    for (int first = 0; first < count;) {
+        const int batch = transfer_batch(packed, capacity, blocks + first, count - first);
+        map_blocks<B>(h, true, blocks + first, batch, d, ia, ja, m, n, window, ldsrc);
+        commGroupStart<B>(h);
+        for (int k = first; k < first + batch; ++k) {
+            const Block<T>& b = blocks[k];
+            send<B>(h, scope, b.data, block_size(b.p), scope == CommScope::Col ? b.p.prow : h->rc_to_rank(b.p.prow, b.p.pcol));
+        }
+        commGroupEnd<B>(h);
+        // CCL sends finish on h->stream before the next map overwrites the
+        // pack. MPI sends are blocking and synchronize the preceding map.
+        first += batch;
     }
-    if (group_root) commGroupEnd<B>(h);
 }
 
 template <DdlaBackend B, typename T>
@@ -442,7 +483,7 @@ void scatter_rows_run(const DdlaHandle_t& h,int k,const typename real_type<T>::t
                 }
                 const int global=share.lo(root)+first+1;
                 scatter_run<B,T>(h,nr,nc,dst,transpose?1:global,transpose?global:1,desc,
-                                root,converted,nr,true,w,backend_bytes-used,host_work,host_bytes);
+                                root,converted,nr,w,backend_bytes-used,host_work,host_bytes);
             }
         }
         ddla::detail::agree_check(h,"scatter_rows completion",[&](ddla::detail::Agree&) {
@@ -516,7 +557,7 @@ void scatter(const DdlaHandle_t& h, int m, int n, T* A, int ia, int ja,
     vector<char> backend_work(h,backend_bytes);
     std::vector<char> host_work(host_bytes);
     // 3. the transfer.
-    matrix_impl::scatter_run<B,T>(h,m,n,A,ia,ja,d,root,src,ldsrc,true,
+    matrix_impl::scatter_run<B,T>(h,m,n,A,ia,ja,d,root,src,ldsrc,
                                   backend_work.data(),backend_bytes,host_work.data(),host_bytes);
 }
 
@@ -525,7 +566,7 @@ void scatter(const DdlaHandle_t& h, int m, int n, T* A, int ia, int ja,
     template void matrix_impl::scatter_check<B,T>(const DdlaHandle_t&,int,int,T*,int,int,const int*,int,const T*,int); \
     template void matrix_impl::gather_run<B,T>(const DdlaHandle_t&,int,int,const T*,int,int,const int*,int,T*,int, \
                                                void*,std::size_t,void*,std::size_t); \
-    template void matrix_impl::scatter_run<B,T>(const DdlaHandle_t&,int,int,T*,int,int,const int*,int,const T*,int,bool, \
+    template void matrix_impl::scatter_run<B,T>(const DdlaHandle_t&,int,int,T*,int,int,const int*,int,const T*,int, \
                                                 void*,std::size_t,void*,std::size_t); \
     template void gather<B, T>(const DdlaHandle_t&, int, int, const T*, int, int, \
                                const int*, int, T*, int); \

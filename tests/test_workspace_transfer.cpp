@@ -56,6 +56,30 @@ public:
     }
 };
 
+// Count owners from global indices, independently of the transfer planner's
+// local prefix arithmetic. In particular, the largest shard need not be on
+// root, and an empty root can still gather a nonempty window.
+template <typename T>
+void exact_transfer_size(DdlaHandle_t h,const int* d,int ia,int ja,int m,int n,int root,
+                         std::size_t backend_bytes,std::size_t host_bytes)
+{
+    std::vector<std::size_t> rows(h->nprows_),cols(h->npcols_);
+    for(int i=ia-1;i<ia-1+m;++i)++rows[indxg2p(i,d[DDLA_MB_],d[DDLA_RSRC_],h->nprows_)];
+    for(int j=ja-1;j<ja-1+n;++j)++cols[indxg2p(j,d[DDLA_NB_],d[DDLA_CSRC_],h->npcols_)];
+    int rr,rc;h->rank_to_rc(root,rr,rc);
+    const bool column=cols[rc]==std::size_t(n);
+    std::size_t expected=0,metadata=0;
+    if(m && n && (!column || h->mypcol_==rc)) {
+        if(h->myid==root) {
+            for(int r=0;r<h->nprows_;++r)for(int c=0;c<h->npcols_;++c)
+                if(r!=rr || c!=rc)expected=std::max(expected,rows[r]*cols[c]);
+            metadata=std::size_t((column?h->nprows_:h->nprocs)-1)*sizeof(matrix_impl::Block<T>);
+        } else expected=rows[h->myprow_]*cols[h->mypcol_];
+    }
+    require_close(h,"transfer query equals largest remote shard / local shard",
+                  backend_bytes==expected*sizeof(T) && host_bytes==metadata?0:1,0);
+}
+
 template <DdlaBackend B,typename T>
 void transfer_case(DdlaHandle_t h,int M,int N,int ia,int ja,int m,int n,int root)
 {
@@ -84,6 +108,7 @@ void transfer_case(DdlaHandle_t h,int M,int N,int ia,int ja,int m,int n,int root
     require_close(h,"one-rank transfer query is pure",pure?0:1,0);
     std::size_t backend_bytes=0,host_bytes=0;
     matrix_impl::transfer_workspace_size<T>(h,m,n,ia,ja,desc,root,&backend_bytes,&host_bytes);
+    exact_transfer_size<T>(h,desc,ia,ja,m,n,root,backend_bytes,host_bytes);
     GuardedScratch scratch(h,backend_bytes,host_bytes);
     for(int pass=0;pass<2;++pass) {
         upload(h,a.ptr,original);
@@ -97,11 +122,13 @@ void transfer_case(DdlaHandle_t h,int M,int N,int ia,int ja,int m,int n,int root
         if(h->myid==root)for(int j=0;j<n;++j)for(int i=0;i<m;++i)
             expected[i+std::size_t(j)*ld]=value<T>(ia-1+i,ja-1+j);
         require_close(h,"gather run order and root padding",same(download(h,window.ptr,expected.size()),expected)?0:1,0);
+        require_close(h,"gather run preserves local source",same(download(h,a.ptr,original.size()),original)?0:1,0);
+        scratch.verify();
         if(h->myid==root)for(int j=0;j<n;++j)for(int i=0;i<m;++i)
             host_window[i+std::size_t(j)*ld]=value<T>(i,j,1000+pass);
         upload(h,window.ptr,host_window);
         workspace_test::Scope scatter_scope;
-        matrix_impl::scatter_run<B,T>(h,m,n,a.ptr,ia,ja,desc,root,window.ptr,ld,true,
+        matrix_impl::scatter_run<B,T>(h,m,n,a.ptr,ia,ja,desc,root,window.ptr,ld,
                                       scratch.backend(),backend_bytes,scratch.host(),host_bytes);
         const auto scatter_snapshot=scatter_scope.finish();
         require_close(h,"scatter run performs no allocation/query",run_allocates_nothing<B>(h,scatter_snapshot,pass)?0:1,0);
@@ -113,6 +140,7 @@ void transfer_case(DdlaHandle_t h,int M,int N,int ia,int ja,int m,int n,int root
                 expected_a[i+std::size_t(j)*desc[DDLA_LLD_]]=value<T>(gr-ia+1,gc-ja+1,1000+pass);
         }
         require_close(h,"scatter run selection and LLD padding",same(download(h,a.ptr,expected_a.size()),expected_a)?0:1,0);
+        require_close(h,"scatter run preserves independent source",same(download(h,window.ptr,host_window.size()),host_window)?0:1,0);
         scratch.verify();
     }
 }
@@ -334,7 +362,12 @@ template <DdlaBackend B> void run(MPI_Comm comm,int pr,int pc,char major)
 #define CASES(T) \
     convert_case<B,T>(h); \
     transfer_case<B,T>(h,19,17,2,3,15,13,h->nprocs-1); \
+    transfer_case<B,T>(h,19,17,2,7,15,2,h->nprocs-1); \
+    transfer_case<B,T>(h,16,1,1,1,15,1,h->nprocs-1); \
     transfer_case<B,T>(h,2,1,1,1,2,1,0); \
+    transfer_case<B,T>(h,2,1,1,1,2,1,h->nprocs-1); \
+    transfer_case<B,T>(h,2,1,3,1,0,1,0); \
+    transfer_case<B,T>(h,2,1,1,2,2,0,h->nprocs-1); \
     transfer_case<B,T>(h,65547,137,3,4,65539,129,h->nprocs-1); \
     rows_case<B,T>(h,7,false); rows_case<B,T>(h,7,true); \
     rows_case<B,T>(h,1,false); rows_case<B,T>(h,0,true); \
@@ -345,6 +378,13 @@ template <DdlaBackend B> void run(MPI_Comm comm,int pr,int pc,char major)
     panel_case<B,T>(h,'R','T'); panel_case<B,T>(h,'C','T')
     CASES(float);CASES(double);CASES(std::complex<float>);CASES(std::complex<double>);
 #undef CASES
+#if DDLA_HAS_GPU
+    if constexpr(B==DdlaBackend::GPU) {
+        DDLA_CHECK(ddlaSetCommunication(h,DdlaCommunication::HostStagedMPI));
+        transfer_case<B,double>(h,19,17,2,3,15,13,h->nprocs-1);
+        transfer_case<B,std::complex<double>>(h,19,17,2,7,15,2,h->nprocs-1);
+    }
+#endif
     if(h->myid==0)std::cout<<"workspace transfer PASS backend="<<int(B)<<" grid="<<pr<<"x"<<pc<<" major="<<major<<std::endl;
     ddlaDestroy(h);
 }
