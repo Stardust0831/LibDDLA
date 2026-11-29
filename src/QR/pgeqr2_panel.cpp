@@ -106,16 +106,14 @@ void qr_panel_gathered(const DdlaHandle_t& handle, T* A, const int* descA, QrWor
                                                ws.lib, ws.lib_bytes);
     }
 
-    // The caller groups the scatter sends on root; peers complete the shared scatter
-    // receive before unpacking their local rows.  T is ONE matrix for the whole owner
+    // Scatter closes each bounded batch's group before reusing its packing;
+    // peers receive before unpacking their local rows. T is ONE matrix for the whole owner
     // column -- every peer takes the same bytes (taus off its diagonal, then the driver
     // row-broadcasts [V | T]) -- so a single Col bcast from the panel root replaces the
     // root's per-peer send loop and the peers' matching receives.
     if (nprows > 1) {
-        if (root) commGroupStart<Backend>(handle);
-        matrix_impl::scatter_run<Backend, T>(handle, m_w, jb, A, g0+1, j0+1, descA, root_rank, W, ldw, false,
+        matrix_impl::scatter_run<Backend, T>(handle, m_w, jb, A, g0+1, j0+1, descA, root_rank, W, ldw,
                                              packed, packed_bytes, ws.blocks, ws.blocks_bytes);
-        if (root) commGroupEnd<Backend>(handle);
         commBcast<Backend>(handle, CommScope::Col, T_panel, std::size_t(jb)*jb, pr0);
         if (!root && lrp_ == 0) DDLA_CHECK(ddlaMemset(handle, V, 0, std::size_t(jb)*sizeof(T)));
     }
